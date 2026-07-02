@@ -26,3 +26,4 @@ Cargo.lock.bak
 .flue/
 fluers-data/
 agent/
+.inline
