@@ -11,6 +11,7 @@
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::warn;
 
 use crate::env::{Limits, SessionEnv};
 use crate::error::RuntimeResult;
@@ -106,12 +107,36 @@ impl Sandbox for LocalSandbox {
                     // (e.g. network blocked but writes only path-confined) is
                     // strictly better than dropping to pure fd-anchored
                     // containment, so a Degrade caller keeps what it can get.
-                    (Enforcement::Partial, OnUnavailable::Degrade) => true,
+                    // Rule 12 (fail-loud): the operator must see that the
+                    // requested profile is only partially enforced.
+                    (Enforcement::Partial, OnUnavailable::Degrade) => {
+                        warn!(
+                            profile = ?policy.profile,
+                            enforcement = "partial",
+                            "process sandbox only partially enforces the \
+                             requested profile; proceeding under `Degrade` with \
+                             the partial process boundary, not the full profile"
+                        );
+                        true
+                    }
                     // Unavailable + Degrade: the backend cannot enforce the
                     // profile AT ALL. Keeping it would pay prepare cost for no
                     // gain and risk a broken no-op wrap; a true degrade drops
                     // it and falls back to fd-anchored path-confinement.
-                    (Enforcement::Unavailable, OnUnavailable::Degrade) => false,
+                    // Rule 12 (fail-loud): this is the dangerous arm — the
+                    // operator configured a boundary and got none. Say it.
+                    (Enforcement::Unavailable, OnUnavailable::Degrade) => {
+                        warn!(
+                            profile = ?policy.profile,
+                            enforcement = "unavailable",
+                            "process sandbox unavailable under `Degrade` policy; \
+                             running WITHOUT a process sandbox. Only fd-anchored \
+                             path-containment remains, which is NOT a security \
+                             boundary — untrusted model-run commands execute with \
+                             no enforced confinement"
+                        );
+                        false
+                    }
                     // Less than fully enforced and the caller refused
                     // degradation: fail loud. Never silently run untrusted
                     // work without the requested boundary.

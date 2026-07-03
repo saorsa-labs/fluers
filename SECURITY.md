@@ -57,8 +57,20 @@ spawn kind:
 
 - **Spawned processes** (the `bash`/`exec` and `grep` tools, which shell out
   via `sh -c`) go **through** the backend: every argv is `wrap()`ped so the
-  shell runs *inside* the boundary, and backend-required env additions
-  survive `env_clear()` (C1). The shell, and anything it spawns, is confined.
+  shell runs *inside* the boundary. The two spawn sites handle the child
+  environment differently:
+  - **`exec` site** runs `env_clear()` then applies a minimal `safe_exec_env()`
+    allowlist (PATH/HOME/locale/…, deliberately narrow so a prompt-injected
+    model cannot exfiltrate provider keys via `env | grep KEY`), then layers
+    the backend's env **additions/overrides** on top (C1).
+  - **`grep` site** inherits the full **parent** environment (pre-WP-2
+    behavior, intentionally preserved) and layers the backend's env
+    **additions/overrides** on top (C1). Grep does *not* `env_clear()`; the
+    model cannot reach the env through grep because the search pattern is
+    shell-quoted (backlog: reconsider once real backends land — WP-5/4e).
+  In both cases the backend returns **additions/overrides, never the complete
+  child env** — the harness owns secret stripping, not the sandbox. The shell,
+  and anything it spawns, is confined.
 - **In-process file tools** (`read`, `write`, `edit`, `glob`) are **not**
   routed through `ProcessSandbox` — they operate in the fluers process itself
   and remain under the fd-anchored path-containment described below. That is a
