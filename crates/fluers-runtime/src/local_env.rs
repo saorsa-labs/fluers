@@ -16,6 +16,7 @@
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rustix::fs::{fstat, ftruncate, mkdirat, open, openat, Dir, FileType, Mode, OFlags};
@@ -50,6 +51,14 @@ pub struct LocalSessionEnv {
     root_fd: OwnedFd,
     #[allow(dead_code)]
     limits: Limits,
+    /// Optional process-sandbox backend (WP-2 slot). `None` ⇒ spawn behaviour
+    /// is byte-identical to pre-WP-2. When `Some`, every exec/grep argv is
+    /// passed through `ProcessSandbox::wrap` and the returned env additions
+    /// survive `env_clear()`.
+    exec_sandbox: Option<Arc<dyn crate::process_sandbox::ProcessSandbox>>,
+    /// Policy matching `exec_sandbox` (profile + egress). `Some` iff the
+    /// backend is `Some`.
+    sandbox_policy: Option<crate::process_sandbox::SandboxPolicy>,
 }
 
 impl LocalSessionEnv {
@@ -57,6 +66,31 @@ impl LocalSessionEnv {
     /// does not exist it is created. An fd is held over the canonical root for
     /// the lifetime of the env.
     pub async fn new(root: impl Into<PathBuf>, limits: Limits) -> RuntimeResult<Self> {
+        Self::build(root, limits, None, None).await
+    }
+
+    /// Crate-private constructor that attaches a (already `prepare`d) process-
+    /// sandbox backend. Called by `LocalSandbox::env_for` on the path where a
+    /// backend is ACTIVELY attached (FullyEnforced, or Partial+Degrade). When
+    /// `env_for` degrades to no backend (Unavailable+Degrade), it calls
+    /// [`LocalSessionEnv::new`] instead — there is no "backend None + policy
+    /// Some" state, so this constructor takes a non-optional backend.
+    pub(crate) async fn new_with_sandbox(
+        root: impl Into<PathBuf>,
+        limits: Limits,
+        backend: Arc<dyn crate::process_sandbox::ProcessSandbox>,
+        policy: crate::process_sandbox::SandboxPolicy,
+    ) -> RuntimeResult<Self> {
+        Self::build(root, limits, Some(backend), Some(policy)).await
+    }
+
+    /// Shared construction for both entry points.
+    async fn build(
+        root: impl Into<PathBuf>,
+        limits: Limits,
+        exec_sandbox: Option<Arc<dyn crate::process_sandbox::ProcessSandbox>>,
+        sandbox_policy: Option<crate::process_sandbox::SandboxPolicy>,
+    ) -> RuntimeResult<Self> {
         let root = root.into();
         tokio::fs::create_dir_all(&root)
             .await
@@ -71,7 +105,51 @@ impl LocalSessionEnv {
         let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let root_fd = open(&canon, root_flags, Mode::empty())
             .map_err(|e| RuntimeError::Io(std::io::Error::from(e)))?;
-        Ok(Self { root_fd, limits })
+        Ok(Self {
+            root_fd,
+            limits,
+            exec_sandbox,
+            sandbox_policy,
+        })
+    }
+
+    /// Wrap a `sh -c <command>` argv through the attached process-sandbox
+    /// backend (if any), returning the (possibly rewritten) argv plus any env
+    /// additions the backend requires.
+    ///
+    /// With no backend, returns the original argv and an empty env — the spawn
+    /// sites then behave byte-identically to pre-WP-2. With a backend, the
+    /// shell runs *inside* the boundary (the wrap target is `sh`, not the raw
+    /// command). An empty wrapped argv is rejected loud (a backend that drops
+    /// the command is a misconfiguration).
+    fn wrap_shell_argv(
+        &self,
+        argv: Vec<String>,
+        cwd: Option<PathBuf>,
+    ) -> RuntimeResult<crate::process_sandbox::WrappedCommand> {
+        let Some(backend) = &self.exec_sandbox else {
+            return Ok(crate::process_sandbox::WrappedCommand {
+                argv,
+                env: std::collections::BTreeMap::new(),
+            });
+        };
+        let policy = self
+            .sandbox_policy
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Sandbox("backend set without policy".into()))?;
+        let ctx = crate::process_sandbox::ExecSandboxContext {
+            workspace_path: Self::fd_real_path(self.root_fd.as_fd())?,
+            cwd,
+            profile: policy.profile,
+            egress: policy.egress.clone(),
+        };
+        let wrapped = backend.wrap(&argv, &ctx)?;
+        if wrapped.argv.is_empty() {
+            return Err(RuntimeError::Sandbox(
+                "process-sandbox backend returned an empty argv".into(),
+            ));
+        }
+        Ok(wrapped)
     }
 
     /// Validate a model-supplied relative path and return its `Normal`
@@ -483,17 +561,24 @@ impl SessionEnv for LocalSessionEnv {
         // which a prompt-injected model could exfiltrate via `env | grep KEY`.
         // Only a safe, minimal allowlist (needed for commands to function) is
         // re-set.
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        // Wrap the `sh -c <command>` argv through the process-sandbox backend
+        // (if attached). With no backend this is a no-op (byte-identical to
+        // pre-WP-2). With a backend the shell runs *inside* the boundary.
+        let wrapped = self.wrap_shell_argv(
+            vec!["sh".into(), "-c".into(), command.into()],
+            Some(cwd_path.clone()),
+        )?;
+        let mut cmd = Command::new(&wrapped.argv[0]);
+        cmd.args(&wrapped.argv[1..])
             .current_dir(&cwd_path)
             .env_clear()
             .envs(safe_exec_env())
+            // Backend-required env additions survive env_clear (C1).
+            .envs(wrapped.env)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(RuntimeError::Io)?;
+            .kill_on_drop(true);
+        let child = cmd.spawn().map_err(RuntimeError::Io)?;
         // `cwd_fd` stays live until end of scope (spawn has run by now).
 
         let timeout_fut = match timeout_ms {
@@ -603,19 +688,28 @@ impl SessionEnv for LocalSessionEnv {
         // forever nor orphan the child. The trait gives no cancel token/timeout,
         // so a fixed ceiling is applied here.
         const GREP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "rg -n --no-follow -- {pat} {search} 2>/dev/null \
-                 || find -P {search} -type f -exec grep -Hn -- {pat} {{}} + 2>/dev/null",
-                pat = shell_quote(pattern),
-            ))
+        // Build the grep shell argv, then wrap it through the backend (if any).
+        // With no backend this is a no-op and the spawn is byte-identical to
+        // pre-WP-2 (grep intentionally does NOT env_clear — it inherits the
+        // parent env). With a backend the shell runs inside the boundary and
+        // backend env additions are applied.
+        let grep_command = format!(
+            "rg -n --no-follow -- {pat} {search} 2>/dev/null \
+             || find -P {search} -type f -exec grep -Hn -- {pat} {{}} + 2>/dev/null",
+            pat = shell_quote(pattern),
+        );
+        let wrapped = self.wrap_shell_argv(vec!["sh".into(), "-c".into(), grep_command], None)?;
+        let mut cmd = Command::new(&wrapped.argv[0]);
+        cmd.args(&wrapped.argv[1..])
             .current_dir(&root_path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(RuntimeError::Io)?;
+            .kill_on_drop(true);
+        // Only apply env additions when a backend is present; with no backend
+        // wrapped.env is empty and `.envs` of an empty map is a no-op, keeping
+        // the no-backend spawn byte-identical to pre-WP-2.
+        cmd.envs(wrapped.env);
+        let child = cmd.spawn().map_err(RuntimeError::Io)?;
         let rg = match tokio::time::timeout(GREP_TIMEOUT, child.wait_with_output()).await {
             Ok(res) => res.map_err(RuntimeError::Io)?,
             // On timeout the `wait_with_output` future is dropped; `kill_on_drop`
@@ -1720,5 +1814,350 @@ mod tests {
 
         // We own `parent` fully — clean up everything under it.
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    // ── WP-2: ProcessSandbox backend slot ───────────────────────────────────
+    //
+    // These tests exercise the *shape* only: a mock `ProcessSandbox` proves
+    // wrap is applied at BOTH spawn sites, fail-closed fires on Refuse+Partial,
+    // and backend-injected env survives into the child. No real backend ships.
+
+    use crate::process_sandbox::{
+        Enforcement, ExecSandboxContext, OnUnavailable, ProcessSandbox, SandboxPolicy,
+        SandboxProfile, WrappedCommand,
+    };
+    use crate::sandbox::Sandbox;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// A mock `ProcessSandbox` that records every wrapped argv, optionally
+    /// injects an env var, and reports a configurable `Enforcement`.
+    struct MockProcessSandbox {
+        enforcement: Enforcement,
+        /// Every argv handed to `wrap`, recorded in order.
+        wraps: Arc<Mutex<Vec<Vec<String>>>>,
+        /// Env additions to inject on every wrap (proves env survives env_clear).
+        inject_env: BTreeMap<String, String>,
+        prepare_calls: Arc<Mutex<u32>>,
+        /// The canonical workspace_path `prepare` saw (proves the backend gets
+        /// the same absolute root LocalSessionEnv anchors on).
+        prepared_workspace: Arc<Mutex<Option<PathBuf>>>,
+    }
+
+    impl MockProcessSandbox {
+        fn new(enforcement: Enforcement) -> Self {
+            Self {
+                enforcement,
+                wraps: Arc::new(Mutex::new(Vec::new())),
+                inject_env: BTreeMap::new(),
+                prepare_calls: Arc::new(Mutex::new(0)),
+                prepared_workspace: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+            self.inject_env = env;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessSandbox for MockProcessSandbox {
+        async fn prepare(&self, ctx: &ExecSandboxContext) -> RuntimeResult<()> {
+            *self.prepare_calls.lock().unwrap() += 1;
+            *self.prepared_workspace.lock().unwrap() = Some(ctx.workspace_path.clone());
+            Ok(())
+        }
+        fn wrap(
+            &self,
+            argv: &[String],
+            _ctx: &ExecSandboxContext,
+        ) -> RuntimeResult<WrappedCommand> {
+            self.wraps.lock().unwrap().push(argv.to_vec());
+            Ok(WrappedCommand {
+                argv: argv.to_vec(),
+                env: self.inject_env.clone(),
+            })
+        }
+        async fn probe(&self, _profile: &SandboxProfile) -> RuntimeResult<Enforcement> {
+            Ok(self.enforcement)
+        }
+        async fn shutdown(&self) -> RuntimeResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wrap_is_applied_at_both_spawn_sites() {
+        // A backend that reports FullDev-FullyEnforced; record every wrap.
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProcessSandbox::new(Enforcement::FullyEnforced));
+        let wraps = Arc::clone(&mock.wraps);
+        let sandbox = crate::LocalSandbox::new(dir.path().to_path_buf()).with_exec_sandbox(
+            mock,
+            SandboxPolicy {
+                profile: SandboxProfile::FullDev,
+                egress: Vec::new(),
+                on_unavailable: OnUnavailable::Degrade,
+            },
+        );
+        let env = sandbox.env_for(dir.path()).await.unwrap();
+
+        // Trigger the exec spawn site.
+        env.exec(
+            "true",
+            Path::new("."),
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        // Trigger the grep spawn site (needs a file to exist).
+        tokio::fs::write(dir.path().join("needle.txt"), "secret\n")
+            .await
+            .unwrap();
+        env.grep("secret", &["."], 10).await.unwrap();
+
+        let recorded = wraps.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "wrap must be called at BOTH spawn sites; got {recorded:?}"
+        );
+        // Each wrap target is `sh -c <...>`.
+        for argv in &recorded {
+            assert_eq!(argv.first().map(String::as_str), Some("sh"));
+            assert_eq!(argv.get(1).map(String::as_str), Some("-c"));
+        }
+    }
+
+    #[tokio::test]
+    async fn refuse_policy_with_partial_probe_errors_at_session_construction() {
+        // Backend reports Partial; policy is Refuse ⇒ env_for must fail loud,
+        // before any command runs.
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProcessSandbox::new(Enforcement::Partial));
+        let sandbox = crate::LocalSandbox::new(dir.path().to_path_buf()).with_exec_sandbox(
+            mock,
+            SandboxPolicy {
+                profile: SandboxProfile::ReadOnly,
+                egress: Vec::new(),
+                on_unavailable: OnUnavailable::Refuse,
+            },
+        );
+        let result = sandbox.env_for(dir.path()).await;
+        let msg = match result {
+            Ok(_) => panic!("Refuse + Partial must fail-closed at env_for; got Ok"),
+            Err(e) => format!("{e:?}"),
+        };
+        assert!(
+            msg.contains("Refuse"),
+            "error must explain the refuse decision: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrap_injected_env_survives_into_child() {
+        // The mock injects FLUERS_SANDBOX_MARKER=ok. After env_clear + the safe
+        // allowlist, the child must still see it (proving C1: wrap env survives).
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("FLUERS_SANDBOX_MARKER".into(), "ok".into());
+        let mock = Arc::new(MockProcessSandbox::new(Enforcement::FullyEnforced).with_env(env));
+        let sandbox = crate::LocalSandbox::new(dir.path().to_path_buf()).with_exec_sandbox(
+            mock,
+            SandboxPolicy {
+                profile: SandboxProfile::FullDev,
+                egress: Vec::new(),
+                on_unavailable: OnUnavailable::Degrade,
+            },
+        );
+        let env = sandbox.env_for(dir.path()).await.unwrap();
+        let res = env
+            .exec(
+                "printf '%s' \"$FLUERS_SANDBOX_MARKER\"",
+                Path::new("."),
+                None,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.exit_code, 0,
+            "marker print must succeed; stderr:\n{}",
+            res.stderr
+        );
+        assert_eq!(
+            res.stdout, "ok",
+            "wrap-injected env must survive env_clear into the child; got stdout:\n{}",
+            res.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn degrade_with_unavailable_drops_the_backend() {
+        // HIGH-1 (red-team): Unavailable + Degrade must DROP the backend and
+        // fall back to fd-anchored containment (no prepare, no wrap calls).
+        // The mock records wraps; none must be recorded after env_for + an exec.
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProcessSandbox::new(Enforcement::Unavailable));
+        let wraps = Arc::clone(&mock.wraps);
+        let prepare_calls = Arc::clone(&mock.prepare_calls);
+        let sandbox = crate::LocalSandbox::new(dir.path().to_path_buf()).with_exec_sandbox(
+            mock,
+            SandboxPolicy {
+                profile: SandboxProfile::ReadOnly,
+                egress: Vec::new(),
+                on_unavailable: OnUnavailable::Degrade,
+            },
+        );
+        let env = sandbox.env_for(dir.path()).await.unwrap();
+        // The session built (Degrade accepted the unavailable backend by
+        // dropping it), so a subsequent exec must NOT go through wrap.
+        env.exec(
+            "true",
+            Path::new("."),
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *prepare_calls.lock().unwrap(),
+            0,
+            "Unavailable+Degrade must not call prepare (backend dropped)"
+        );
+        assert!(
+            wraps.lock().unwrap().is_empty(),
+            "Unavailable+Degrade must not wrap any command (backend dropped)"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_backend_creates_missing_root_and_passes_canonical_path() {
+        // Regression (advisor): the active-backend path canonicalizes the root
+        // before building the env. `LocalSessionEnv::new` creates a missing
+        // root; the backend path MUST match that parity (create-then-canonicalize)
+        // so a non-existent root doesn't fail env_for. And `prepare` must see the
+        // SAME canonical absolute path the env anchors on.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_root = dir.path().join("does-not-exist-yet");
+        let mock = Arc::new(MockProcessSandbox::new(Enforcement::FullyEnforced));
+        let prepared = Arc::clone(&mock.prepared_workspace);
+        let sandbox = crate::LocalSandbox::new(missing_root.clone()).with_exec_sandbox(
+            mock,
+            SandboxPolicy {
+                profile: SandboxProfile::FullDev,
+                egress: Vec::new(),
+                on_unavailable: OnUnavailable::Degrade,
+            },
+        );
+        // Must succeed (root created), not error on a missing root.
+        let env = sandbox.env_for(&missing_root).await.unwrap();
+        let prepared_path = prepared.lock().unwrap().clone();
+        assert!(
+            prepared_path.is_some(),
+            "prepare must have been called with a workspace_path"
+        );
+        let prepared_path = prepared_path.unwrap();
+        assert!(
+            prepared_path.is_absolute(),
+            "prepare must see a canonical ABSOLUTE workspace path; got {prepared_path:?}"
+        );
+        // The root now exists on disk (created by env_for).
+        assert!(
+            missing_root.exists(),
+            "active-backend path must create the missing root (parity with new)"
+        );
+        // A command runs (the env is usable).
+        env.exec(
+            "true",
+            Path::new("."),
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrap_injected_env_survives_into_grep_child() {
+        // MEDIUM-2 (red-team): prove backend-injected env reaches the GREP
+        // child specifically (grep has no env_clear, unlike exec). The previous
+        // version of this test was a false positive (it materialized the marker
+        // via exec then grepped a literal). Instead: a mock that REWRITES argv
+        // to `test "$VAR" = VAL && exec "$@" <original argv...>` so the child
+        // verifies its own env before running the real grep. If the env var is
+        // absent, the `test` fails, the child exits before grep, and the result
+        // is empty.
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("needle.txt"), "findme\n")
+            .await
+            .unwrap();
+        let mock = Arc::new(CheckingEnvMock::new("FLUERS_GREP_MARKER", "GREP_OK"));
+        let sandbox = crate::LocalSandbox::new(dir.path().to_path_buf()).with_exec_sandbox(
+            mock,
+            SandboxPolicy {
+                profile: SandboxProfile::FullDev,
+                egress: Vec::new(),
+                on_unavailable: OnUnavailable::Degrade,
+            },
+        );
+        let env = sandbox.env_for(dir.path()).await.unwrap();
+        let matches = env.grep("findme", &["needle.txt"], 10).await.unwrap();
+        assert!(
+            !matches.is_empty(),
+            "grep child must see the backend-injected marker env (the \
+             `test` guard would have exited before grep otherwise); got {matches:?}"
+        );
+    }
+
+    /// A `ProcessSandbox` that asserts a specific env var is present in every
+    /// wrapped child before execing the original argv. Used by the grep
+    /// env-propagation test: the wrap rewrites argv to
+    /// `sh -c 'test "$VAR" = VAL && exec "$@"' -- <original argv...>`, so the
+    /// child checks its OWN env; if the backend-injected var didn't survive to
+    /// the spawn, `test` fails and the original command never runs.
+    struct CheckingEnvMock {
+        var: String,
+        val: String,
+        prepare_calls: Arc<Mutex<u32>>,
+    }
+
+    impl CheckingEnvMock {
+        fn new(var: &str, val: &str) -> Self {
+            Self {
+                var: var.into(),
+                val: val.into(),
+                prepare_calls: Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessSandbox for CheckingEnvMock {
+        async fn prepare(&self, _ctx: &ExecSandboxContext) -> RuntimeResult<()> {
+            *self.prepare_calls.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn wrap(
+            &self,
+            argv: &[String],
+            _ctx: &ExecSandboxContext,
+        ) -> RuntimeResult<WrappedCommand> {
+            // Rewrite to: sh -c 'test "$VAR" = VAL && exec "$@"' -- <argv...>
+            let guard = format!("test \"${}\" = {} && exec \"$@\"", self.var, self.val);
+            let mut wrapped = vec!["sh".to_string(), "-c".to_string(), guard, "--".to_string()];
+            wrapped.extend(argv.iter().cloned());
+            let mut env = BTreeMap::new();
+            env.insert(self.var.clone(), self.val.clone());
+            Ok(WrappedCommand { argv: wrapped, env })
+        }
+        async fn probe(&self, _profile: &SandboxProfile) -> RuntimeResult<Enforcement> {
+            Ok(Enforcement::FullyEnforced)
+        }
+        async fn shutdown(&self) -> RuntimeResult<()> {
+            Ok(())
+        }
     }
 }
