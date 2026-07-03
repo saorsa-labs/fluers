@@ -4,6 +4,24 @@ All notable changes to **fluers** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] — 2026-07-01
+
+*This section is documented retroactively: the changelog was first maintained at
+0.6.0, but this behavior change shipped in 0.5.2 and is the one runtime-affecting
+change invisible to `cargo check`. Recorded here so consumers crossing the
+boundary have an accurate reference.*
+
+### Security
+
+- **`LocalSessionEnv` exec/bash now clears the parent environment** and re-applies
+  a minimal allowlist (`PATH HOME USER LOGNAME SHELL TMPDIR TZ LANG LANGUAGE LC_*`);
+  non-allowlisted env vars are no longer inherited by model-run commands. Secret-leak
+  hardening: a prompt-injected model can no longer exfiltrate provider keys/tokens
+  via `env | grep KEY` or `echo $OPENAI_API_KEY` from a model-run command. Consumers
+  needing secrets/config in model-run commands must provide explicit bindings
+  (planned, WP-5 — see [`docs/MIGRATION.md`](docs/MIGRATION.md)). **Grep env
+  behavior unchanged.**
+
 ## [0.6.0] — 2026-07-03
 
 **Production-readiness milestone.** Two real consumers — **fae** (embeds the
@@ -59,4 +77,9 @@ those consumers depend on.
   parent env inherited + additions). In-process file tools stay fd-anchored
   (containment, not a security boundary). See [`SECURITY.md`](SECURITY.md).
 
+> **Note for consumers crossing from ≤0.5.1:** the exec env-clear behavior change
+> shipped in **0.5.2**, not 0.6.0 — see the [0.5.2] entry above. 0.6.0 introduces
+> no environment-behavior change.
+
+[0.5.2]: https://github.com/saorsa-labs/fluers/releases/tag/v0.5.2
 [0.6.0]: https://github.com/saorsa-labs/fluers/releases/tag/v0.6.0
