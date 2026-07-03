@@ -7,6 +7,35 @@ A phased roadmap for porting Flue (TypeScript) to Fluers (Rust).
 > (`fluers-core`) comes first because Flue's own harness depends on layers
 > that have no Rust equivalent.
 
+## 0.6.0 production-readiness reordering (2026-07)
+
+> ⚠️ **Reordering note:** the **production-readiness milestone** (the WP-1..4
+> work in [`docs/DEV_BRIEF.md`](DEV_BRIEF.md)) was prioritized **above** the
+> original MVP 3.5 / MVP 4 ordering, because two real consumers — **fae**
+> (embeds the library in-process) and **x0x-symphony** (runs the binary
+> headless) — needed a production-ready core, embedding guard, and headless
+> contract before further platform slices. The milestone is complete as of
+> **0.6.0**:
+>
+> - **WP-1** headless runner contract (unblocks symphony).
+> - **WP-2** `ProcessSandbox` trait slot (C1–C4 semantics; real backend via
+>   `saorsa-sandbox` lands in MVP 4 / 4e).
+> - **WP-3** embedding-first dependency guard (fluers-core/runtime pull no
+>   network/server/db crates, enforced).
+> - **WP-4** skill-packaging alignment to fae's scheme (design gate).
+>
+> **Consequences for the original phasing:**
+> - **MVP 3.5 (build/deploy, container images) stays LAST** — fae embeds the
+>   library and symphony runs the binary; container images serve neither
+>   consumer now.
+> - **MVP 4 / 4e is redefined** as wiring the shared `saorsa-sandbox` crate
+>   (not a remote E2B/Daytona sandbox, which is demoted to backlog). 4e waits
+>   on that crate's extraction (x0x-symphony XSY-0042). See
+>   [`MVP4_PLAN.md`](MVP4_PLAN.md).
+>
+> The numbered phases below are unchanged in content; this note records *why*
+> the work landed out of the original numeric order.
+
 ## Scope reality check
 
 Flue is large. Indicative sizes from the upstream tree:

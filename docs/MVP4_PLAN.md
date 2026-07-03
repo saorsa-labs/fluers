@@ -130,14 +130,41 @@ server (e.g. the filesystem reference server).
 
 ---
 
-### 4e — Remote sandbox
+### 4e — Wire the published `saorsa-sandbox` crate *(redefined in the
+production-readiness milestone; see `docs/DEV_BRIEF.md` WP-2/WP-5)*
 
-**Behind the existing `Sandbox` trait.**
+> **Redefined (2026-07):** this slice is **no longer** the remote-container
+> sandbox. It is now **config + wiring only**: consume the shared
+> `saorsa-sandbox` crate (extracted from x0x-symphony's XSY-0042) into the
+> WP-2 `ProcessSandbox` trait slot. Fluers' local trait slot (WP-2) preserves
+> the required C1–C4 semantics; 4e replaces it with, re-exports, or adapts to
+> the shared crate's final API, and adds the probe matrix to CI where the host
+> supports it.
 
-- E2B or Daytona adapter (env-gated; `LocalSessionEnv` remains the default).
-- **Tests:** env-gated; never required for workspace CI.
+**Behind the existing `Sandbox` / `ProcessSandbox` traits (WP-2).**
 
-**Exit criteria:** a tool that shells out inside a remote container sandbox.
+- Wire the shared `saorsa-sandbox` backends (native Tier 2: Seatbelt on macOS,
+  bubblewrap on Linux; prioritized for fae end-user installs that have no
+  Node runtime; srt where present). Config + wiring only in fluers.
+- **Tests:** the probe matrix runs in CI only where the host supports the
+  backend; never required for workspace CI on unsupported hosts.
+- **Wrong layer guard:** if you find yourself writing Seatbelt or bubblewrap
+  logic in fluers, stop — that belongs in `saorsa-sandbox`, not here.
+
+**Exit criteria:** a `ProcessSandbox` backend sourced from `saorsa-sandbox`
+wraps model-run commands with a real enforced boundary (probe passes on a
+host that supports it), threaded through the WP-2 spawn sites.
+
+> **Backlog (demoted):** E2B / Daytona remote-container sandbox is **optional
+> and demoted to backlog** — neither fae (embeds the library in-process) nor
+> symphony (runs the binary) needs a remote container sandbox. Tracked as a
+> future possibility, not an MVP 4 deliverable.
+
+> **Cross-team note:** the shared-crate reconciliation is tracked in the WP-5
+> backlog. D1 is locked (env = additions/overrides, not complete env —
+> load-bearing for fluers' threat model); D2 (split lifecycle: one prepare per
+> session + cheap per-command wrap) is agreed as the shared target shape,
+> which symphony adopts in XSY-0042. Names deferred to the shared crate.
 
 ---
 
@@ -160,14 +187,17 @@ with depth-limit enforcement.
 4a (Postgres) ──┐
                 ├─► 4c (OTel) ──► 4f (subagents)
 4b (mem0) ──────┘
-4d (MCP)        (independent)
-4e (sandbox)    (independent, env-gated)
+4d (MCP)            (independent)
+4e (saorsa-sandbox) (waits on shared crate, XSY-0042)
 ```
 
 - 4a and 4b are independent and lowest-risk; both unblock real deployments.
 - 4c requires the EventBus emission wiring first (deferred from MVP 2).
 - 4f requires 4a + 4c to be stable.
-- 4d and 4e are self-contained and can proceed in parallel with anything.
+- 4d is self-contained and can proceed in parallel with anything.
+- **4e waits on `saorsa-sandbox`** (redefined: config + wiring of the shared
+  crate, not a remote sandbox). Gated on the crate's extraction
+  (x0x-symphony XSY-0042) and the fluers↔symphony trait reconciliation.
 
 ## Non-goals (deferred beyond MVP 4)
 

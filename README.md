@@ -7,9 +7,24 @@
 > architecture — this project wouldn't exist without their excellent original work. See
 > [`NOTICE`](NOTICE) for the full attribution.
 >
-> Status: 🚧 **Scaffolded.** Crate graph, trait foundations, and CLI compile and run.
-> Behavior is intentionally stubbed behind a phased MVP plan — see
-> [`docs/PORTING_PLAN.md`](docs/PORTING_PLAN.md).
+> Status: **0.6.0 — production-readiness milestone complete; embedding-first core.**
+>
+> The **production-readiness milestone** (WP-1..4) is complete:
+> - **Headless runner contract** (`fluers run --headless`) speaks the
+>   x0x-symphony ShellRunner contract — stdin→EOF prompt, exit codes, tty guard.
+> - **Sandbox trait slot** (`ProcessSandbox`) holds the C1–C4 semantics a real
+>   backend fills when the shared `saorsa-sandbox` crate ships (WP-5/4e). With
+>   no backend attached, spawn behavior is byte-identical to pre-WP-2.
+> - **Embedding-first guard** — `fluers-core`/`fluers-runtime` pull **no**
+>   `reqwest`/`hyper`/`axum`/`sqlx`/`opentelemetry`, enforced by a CI dep-guard.
+>   fae embeds fluers-runtime in-process behind a local `ModelProvider`.
+> - **Skill-packaging alignment** to fae's `MANIFEST.json` scheme, gated on
+>   executability (source-verified).
+>
+> **What's next:** WP-5 (MVP 4 slices) is gated on the shared `saorsa-sandbox`
+> crate extraction; MVP 3.5 (build/deploy/images) stays last. See
+> [`docs/PORTING_PLAN.md`](docs/PORTING_PLAN.md) and
+> [`docs/DEV_BRIEF.md`](docs/DEV_BRIEF.md).
 
 Flue is *"not another SDK"* — it's a programmable **harness** that gives any
 model the context and environment it needs for autonomous work: sessions,
