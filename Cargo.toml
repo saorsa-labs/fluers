@@ -96,7 +96,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 
 # Utilities
 proptest = "1"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 url = "2"
 bytes = "1"

@@ -32,7 +32,23 @@ pub enum CoreError {
     #[error("transport error: {0}")]
     Transport(String),
 
-    /// A caller cancelled the operation (e.g. deadline elapsed).
+    /// A caller cancelled the operation (e.g. SIGINT, token triggered).
+    ///
+    /// Distinct from [`CoreError::TurnTimeout`]: a *caller-initiated* abort,
+    /// not a deadline elapsing. Keeping the two separate lets the CLI map a
+    /// turn-budget timeout to exit code `124` without string-matching the
+    /// message (the headless runner contract distinguishes them).
     #[error("operation cancelled: {0}")]
     Cancelled(String),
+
+    /// A per-turn deadline elapsed (the agent loop's `turn_timeout_ms`).
+    ///
+    /// Mapped to exit code `124` by the CLI headless runner (matching the
+    /// `timeout(1)` convention used by the bash tool). This is a *deadline*
+    /// event, not caller-initiated cancellation — see [`CoreError::Cancelled`].
+    #[error("turn timed out after {ms}ms")]
+    TurnTimeout {
+        /// The per-turn deadline that was exceeded, in milliseconds.
+        ms: u64,
+    },
 }

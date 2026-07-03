@@ -9,6 +9,7 @@ use fluers_core::tool::Tool;
 use fluers_core::{run_agent, run_agent_streaming, Model, RunConfig, StreamEvent};
 use fluers_providers::OpenAiCompatibleProvider;
 use fluers_runtime::{Limits, LocalSessionEnv};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 /// Redact the password component of any `postgres://user:pass@host` URL
@@ -92,6 +93,12 @@ pub(crate) struct RunArgs {
     /// The prompt to run.
     #[arg(long)]
     pub prompt: Option<String>,
+    /// Headless mode: read the prompt from stdin until EOF, stream the agent's
+    /// reply to stdout, and emit ALL diagnostics to stderr. Designed to be
+    /// driven as a child process (one invocation = one turn). See
+    /// `docs/HEADLESS_CONTRACT.md`. Mutually exclusive with `--prompt`.
+    #[arg(long, default_value_t = false)]
+    pub headless: bool,
     /// Working directory the sandbox is rooted in (default: cwd).
     #[arg(long)]
     pub workdir: Option<PathBuf>,
@@ -297,15 +304,169 @@ fn build_memory_adapter(
 }
 
 /// Resolve a provider from the chosen backend.
-fn build_provider(args: &RunArgs) -> anyhow::Result<OpenAiCompatibleProvider> {
-    match args.provider.as_deref().unwrap_or("openrouter") {
-        "openrouter" => Ok(OpenAiCompatibleProvider::try_openrouter()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .with_header("X-Title", "fluers")
-            .with_header("HTTP-Referer", "https://github.com/saorsa-labs/fluers")),
-        "minimax" => {
-            Ok(OpenAiCompatibleProvider::try_minimax().map_err(|e| anyhow::anyhow!("{e}"))?)
+/// The outcome category of `fluers run`, mapped to a process exit code.
+///
+/// `main` translates this into [`std::process::ExitCode`] so the headless
+/// runner contract is honored exactly (success `0`, turn failure `1`,
+/// usage/config `2`, turn-budget timeout `124`) — no `anyhow` bubbling to a
+/// generic `1`. See `docs/HEADLESS_CONTRACT.md`.
+#[derive(Debug)]
+pub(crate) enum RunError {
+    /// Config/usage error (bad flags, missing key, empty prompt, …) → exit `2`.
+    Usage(String),
+    /// A per-turn deadline elapsed → exit `124` (the `timeout(1)` convention;
+    /// also the bash tool's timeout exit code).
+    TurnTimeout {
+        /// The per-turn deadline that was exceeded, in milliseconds.
+        ms: u64,
+    },
+    /// Any other agent/run failure → exit `1`.
+    Failed(String),
+}
+
+impl RunError {
+    /// Construct a usage/config error.
+    fn usage(msg: impl Into<String>) -> Self {
+        Self::Usage(msg.into())
+    }
+}
+
+impl From<anyhow::Error> for RunError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+impl From<fluers_core::CoreError> for RunError {
+    fn from(e: fluers_core::CoreError) -> Self {
+        match e {
+            // The one variant that must not collapse into a generic exit `1`.
+            fluers_core::CoreError::TurnTimeout { ms } => Self::TurnTimeout { ms },
+            other => Self::Failed(other.to_string()),
         }
+    }
+}
+
+impl From<fluers_runtime::RuntimeError> for RunError {
+    fn from(e: fluers_runtime::RuntimeError) -> Self {
+        match e {
+            // Surface a turn-budget timeout (wrapped from core) as exit `124`.
+            fluers_runtime::RuntimeError::Core(fluers_core::CoreError::TurnTimeout { ms }) => {
+                Self::TurnTimeout { ms }
+            }
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Map an agent-run [`fluers_core::CoreError`] into a [`RunError`], preserving
+/// the per-turn timeout as exit `124` and prefixing everything else with the
+/// `agent run failed: ` context.
+fn map_run_error(e: fluers_core::CoreError) -> RunError {
+    match e {
+        fluers_core::CoreError::TurnTimeout { ms } => RunError::TurnTimeout { ms },
+        other => RunError::Failed(format!("agent run failed: {other}")),
+    }
+}
+
+/// Stable namespace for [`resolve_session_id`]'s v5 alias hashing.
+///
+/// A fixed, opaque 128-bit constant (NOT derived from any secret or
+/// machine-specific value — just random bytes pinned once). Hardcoded so a
+/// given alias (e.g. `sym-123`) always maps to the **same** internal UUID
+/// across fluers versions, builds, and machines: resume would break if this
+/// changed per run or per host. If it ever MUST change, all prior alias-derived
+/// sessions become unresumable — treat edits as a breaking change.
+const SESSION_ALIAS_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x44c5_b6f1_2e9a_4f7d_a8c3_0172_9e55_d4b0);
+
+/// Maximum bytes accepted on stdin in headless mode. Guards against a
+/// runaway/malicious orchestrator exhausting memory with an unbounded prompt
+/// read. Symphonic prompts are small (an issue body + context); 1 MiB is
+/// ample headroom. Exceeding it is a usage error (exit 2).
+const HEADLESS_MAX_PROMPT_BYTES: u64 = 1024 * 1024;
+
+/// Resolve a `--session` value to an internal [`uuid::Uuid`].
+///
+/// - A bare UUID is returned unchanged (legacy/normal behavior).
+/// - Any other string (e.g. symphony's `sym-<issue>`) is hashed via v5 (SHA-1
+///   over [`SESSION_ALIAS_NAMESPACE`]) into a **deterministic** UUID, so the
+///   same alias resumes the same on-disk JSON session across invocations.
+///
+/// This keeps the symphony preset's human-readable `--session "sym-{issue}"`
+/// working without widening `SessionId` (a `Uuid` type alias used throughout
+/// persistence/runner) to `String`.
+fn resolve_session_id(value: &str) -> anyhow::Result<uuid::Uuid> {
+    match uuid::Uuid::parse_str(value) {
+        Ok(id) => Ok(id),
+        Err(_) => {
+            // Validate the alias is filesystem-safe AND log-safe even though
+            // the on-disk filename ends up being the hashed UUID. Defence in
+            // depth: reject path separators, `..`, control/ANSI chars, and
+            // non-printable unicode so the alias can't corrupt terminal/log
+            // output (it's echoed into stderr banners) or surprise a future
+            // change that stores the literal string. Allow only printable
+            // ASCII alphanumerics plus `-`, `_`, `.`, and `~` (URL-safe set).
+            if value.is_empty()
+                || value == ".."
+                || value.contains("..")
+                || !value.bytes().all(is_safe_alias_byte)
+            {
+                // Debug-format the value so control/ANSI chars are escaped and
+                // cannot corrupt the terminal/log line carrying this message.
+                return Err(anyhow::anyhow!(
+                    "invalid --session alias {:?}: must be non-empty and use \
+                     only [A-Za-z0-9._~-] (no path separators, `..`, control, or ANSI chars)",
+                    value
+                ));
+            }
+            Ok(uuid::Uuid::new_v5(
+                &SESSION_ALIAS_NAMESPACE,
+                value.as_bytes(),
+            ))
+        }
+    }
+}
+
+/// Is this byte allowed in a `--session` alias? See [`resolve_session_id`].
+///
+/// Accepts URL-safe printable ASCII: alphanumerics, `-`, `_`, `.`, `~`.
+/// Rejects everything else (path separators, spaces, control/ANSI, non-ASCII).
+const fn is_safe_alias_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+fn build_provider(args: &RunArgs) -> anyhow::Result<Arc<dyn fluers_core::ModelProvider>> {
+    match args.provider.as_deref().unwrap_or("openrouter") {
+        "mock" => {
+            // The mock provider is a test/dev convenience ONLY. Gated behind
+            // `debug_assertions` so a release (production) binary fails loud
+            // (config error → exit 2) instead of silently serving fake
+            // responses — a misconfigured `--provider mock` preset must not
+            // produce fake-green runs in production. Debug builds (incl. the
+            // binary the integration test spawns, built in the dev profile)
+            // keep it available.
+            #[cfg(debug_assertions)]
+            {
+                Ok(Arc::new(fluers_providers::MockProvider::new()))
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                Err(anyhow::anyhow!(
+                    "the mock provider is unavailable in release builds \
+                     (it is a test/dev convenience, not a production backend)"
+                ))
+            }
+        }
+        "openrouter" => Ok(Arc::new(
+            OpenAiCompatibleProvider::try_openrouter()
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_header("X-Title", "fluers")
+                .with_header("HTTP-Referer", "https://github.com/saorsa-labs/fluers"),
+        )),
+        "minimax" => Ok(Arc::new(
+            OpenAiCompatibleProvider::try_minimax().map_err(|e| anyhow::anyhow!("{e}"))?,
+        )),
         "custom" => {
             let url = args
                 .base_url
@@ -322,26 +483,87 @@ fn build_provider(args: &RunArgs) -> anyhow::Result<OpenAiCompatibleProvider> {
             // real key.
             let is_local = url.contains("127.0.0.1") || url.contains("localhost");
             if is_local && key.trim().is_empty() {
-                Ok(OpenAiCompatibleProvider::new(url, "local-no-key"))
+                Ok(Arc::new(OpenAiCompatibleProvider::new(url, "local-no-key")))
             } else {
-                Ok(OpenAiCompatibleProvider::try_new(url, key, envvar)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?)
+                Ok(Arc::new(
+                    OpenAiCompatibleProvider::try_new(url, key, envvar)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                ))
             }
         }
         other => Err(anyhow::anyhow!(
-            "unknown provider `{other}` (openrouter|minimax|custom)"
+            "unknown provider `{other}` (openrouter|minimax|custom|mock)"
         )),
     }
 }
 
 /// `fluers run`
-pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(args: RunArgs) -> Result<(), RunError> {
+    // Headless: read the prompt from stdin until EOF (symphony writes the
+    // prompt then closes the pipe). Done FIRST — it's cheap, has no side
+    // effects, and lets a missing prompt fail fast with exit 2 before any
+    // provider/config work. `--prompt` is rejected in headless to avoid an
+    // ambiguous double source of the prompt.
+    let headless_prompt: Option<String> = if args.headless {
+        // Reject --list-sessions + --headless BEFORE any stdin read or adapter
+        // setup: it's a pure usage error (list-sessions is a management
+        // command, not a headless turn; it would print ids to stdout and
+        // corrupt the agent-output stream). Failing here avoids DB/network
+        // side effects for the rejected case.
+        if args.list_sessions {
+            return Err(RunError::usage(
+                "--list-sessions cannot be combined with --headless",
+            ));
+        }
+        if args.prompt.is_some() {
+            return Err(RunError::usage(
+                "--prompt cannot be combined with --headless (headless reads stdin)",
+            ));
+        }
+        // The headless contract: never block on a tty. If stdin is an
+        // interactive terminal (an orchestrator misconfiguration — symphony
+        // always pipes the prompt), fail fast with exit 2 instead of hanging.
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return Err(RunError::usage(
+                "headless mode requires the prompt on stdin (piped), not a tty",
+            ));
+        }
+        // Bound the read so a runaway/malicious caller can't exhaust memory.
+        // Read up to (cap + 1) bytes in ONE pass: if we get more than the cap,
+        // the caller exceeded the budget → usage error (exit 2), not a silent
+        // truncation. Reading raw bytes (not a string) sidesteps a partial-UTF-8
+        // error at the byte boundary; validity is checked after the size check.
+        let mut raw = Vec::new();
+        tokio::io::stdin()
+            .take(HEADLESS_MAX_PROMPT_BYTES + 1)
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| RunError::usage(format!("failed to read prompt from stdin: {e}")))?;
+        if raw.len() > HEADLESS_MAX_PROMPT_BYTES as usize {
+            return Err(RunError::usage(format!(
+                "headless prompt exceeds the {HEADLESS_MAX_PROMPT_BYTES}-byte cap"
+            )));
+        }
+        let buf = String::from_utf8(raw)
+            .map_err(|e| RunError::usage(format!("headless prompt is not valid UTF-8: {e}")))?;
+        if buf.trim().is_empty() {
+            return Err(RunError::usage(
+                "headless mode requires a non-empty prompt on stdin",
+            ));
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
     // Load config: explicit --config path, else ./fluers.toml if present.
     let config_path = args
         .config
         .clone()
         .unwrap_or_else(|| PathBuf::from("fluers.toml"));
-    let cfg = crate::config::Config::load(&config_path)?;
+    let cfg = crate::config::Config::load(&config_path)
+        .map_err(|e| RunError::usage(format!("config load failed: {e}")))?;
 
     // Resolve effective args: CLI flags override config, config overrides defaults.
     let provider_name = args
@@ -369,6 +591,7 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
         model: Some(model),
         base_url: args.base_url.clone().or(cfg.base_url.clone()),
         prompt: args.prompt.clone(),
+        headless: args.headless,
         workdir: Some(workdir.clone()),
         max_turns: Some(max_turns),
         turn_timeout_ms,
@@ -389,6 +612,19 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
         list_sessions: false,
     };
 
+    // Apply headless overrides: inject the stdin prompt and force streaming
+    // (the headless contract streams text deltas to stdout). With tools
+    // enabled the streaming path transparently falls back to buffered mode;
+    // either way stdout carries agent output only.
+    let merged = if let Some(prompt) = headless_prompt {
+        let mut m = merged;
+        m.prompt = Some(prompt);
+        m.stream = true;
+        m
+    } else {
+        merged
+    };
+
     // ── Session persistence setup ──────────────────────────────────────────
     // Resolve the persistence adapter. `--database-url` selects a Postgres
     // backend; otherwise JSON files under the sessions directory are used.
@@ -401,7 +637,9 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
                     .await
                     .map_err(|e| {
                         let msg = redact_postgres_url(&e.to_string());
-                        anyhow::anyhow!("postgres connect failed: {msg}")
+                        // A bad/unreachable database URL is a config error,
+                        // not a turn failure — map to exit 2.
+                        RunError::usage(format!("postgres connect failed: {msg}"))
                     })?,
             )
         } else {
@@ -413,6 +651,7 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
         };
 
     if args.list_sessions {
+        // (The headless case was already rejected before adapter setup above.)
         let ids = adapter
             .list_sessions()
             .await
@@ -427,8 +666,7 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let provider = build_provider(&merged)?;
-    let provider: Arc<dyn fluers_core::ModelProvider> = Arc::new(provider);
+    let provider = build_provider(&merged).map_err(|e| RunError::usage(e.to_string()))?;
     let env: Arc<dyn fluers_runtime::SessionEnv> =
         Arc::new(LocalSessionEnv::new(&workdir, Limits::default()).await?);
 
@@ -438,9 +676,11 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
 
     // Resolve the session id: explicit --session, else generate a new one.
+    // A non-UUID `--session` (e.g. symphony's `sym-<issue>`) is hashed to a
+    // deterministic UUID so the same alias resumes the same on-disk session.
     let session_id = match &merged.session {
-        Some(s) => uuid::Uuid::parse_str(s)
-            .map_err(|e| anyhow::anyhow!("invalid --session id `{s}`: {e}"))?,
+        Some(s) => resolve_session_id(s)
+            .map_err(|e| RunError::usage(format!("invalid --session id {:?}: {e}", s)))?,
         None => uuid::Uuid::new_v4(),
     };
 
@@ -692,8 +932,12 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
             &hooks,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("agent run failed: {e}"))?;
+        .map_err(map_run_error)?;
         println!();
+        // Flush stdout: under a piped stdout (symphony's Stdio::piped()) it is
+        // block-buffered, and the final newline must reach the pipe before exit.
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
         eprintln!("→ done in {} turn(s)", outcome.turns);
         eprintln!("→ session persisted: {session_id}  (resume with --session {session_id})");
         flush_otel!();
@@ -714,11 +958,14 @@ pub(crate) async fn run(args: RunArgs) -> anyhow::Result<()> {
         &hooks,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("agent run failed: {e}"))?;
+    .map_err(map_run_error)?;
 
     eprintln!("→ done in {} turn(s)", outcome.turns);
     eprintln!("→ session persisted: {session_id}  (resume with --session {session_id})");
     println!("{}", outcome.final_text);
+    // Flush stdout (block-buffered under a pipe; the final answer must drain).
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
     flush_otel!();
     Ok(())
 }
@@ -752,6 +999,7 @@ pub(crate) async fn dev(args: DevArgs) -> anyhow::Result<()> {
         model: Some(model_id.clone()),
         base_url: cfg.base_url.clone(),
         prompt: None,
+        headless: false,
         workdir: None,
         max_turns: None,
         turn_timeout_ms: None,
@@ -775,7 +1023,6 @@ pub(crate) async fn dev(args: DevArgs) -> anyhow::Result<()> {
     // EventBus wired into every agent run) is a follow-up; the flag/env value
     // is threaded here so it is no longer silently dropped, and so a future
     // dev-side init consumes it without a second change here.
-    let provider: Arc<dyn fluers_core::ModelProvider> = Arc::new(provider);
     let model = Model::new(&model_id);
 
     let workdir = args

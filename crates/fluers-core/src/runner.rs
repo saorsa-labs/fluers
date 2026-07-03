@@ -433,9 +433,7 @@ async fn collect_streamed_turn(
                         Ok(None) => break, // stream ended cleanly
                         Err(_) => {
                             let ms = turn_timeout_ms.unwrap_or(0);
-                            return Err(CoreError::Cancelled(format!(
-                                "turn timed out after {ms}ms"
-                            )));
+                            return Err(CoreError::TurnTimeout { ms });
                         }
                     },
                 }
@@ -728,11 +726,7 @@ async fn invoke_with_budget(
                     Err(CoreError::Cancelled("turn cancelled during invoke".into()))
                 }
                 res = timeout => {
-                    res.map_err(|_| {
-                        CoreError::Cancelled(format!(
-                            "turn timed out after {ms}ms"
-                        ))
-                    })?
+                    res.map_err(|_| CoreError::TurnTimeout { ms })?
                 }
             }
         }
@@ -1520,8 +1514,8 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(CoreError::Cancelled(_))),
-            "expected a streaming timeout cancellation, got {result:?}"
+            matches!(result, Err(CoreError::TurnTimeout { ms: 100 })),
+            "expected a streaming turn timeout, got {result:?}"
         );
     }
 
@@ -1579,8 +1573,8 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(CoreError::Cancelled(_))),
-            "expected cancelled, got {result:?}"
+            matches!(result, Err(CoreError::TurnTimeout { ms: 100 })),
+            "expected turn timeout, got {result:?}"
         );
     }
 
