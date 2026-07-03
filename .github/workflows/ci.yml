@@ -90,3 +90,21 @@ jobs:
       # `cargo check` (not full test) on the declared MSRV — the workspace
       # `rust-version = "1.96"`.
       - run: cargo check --workspace --all-targets
+
+  # macOS is a first-class target (fae embeds fluers on macOS; the headless
+  # contract and future Seatbelt sandbox wiring are platform-specific). This
+  # job compiles and runs the full test suite on macOS so a darwin regression
+  # can't land silently. Kept focused on check + test only (not clippy/doc/
+  # MSRV/fmt) to avoid doubling the cost of those platform-agnostic jobs;
+  # clippy on darwin adds no signal the ubuntu clippy job doesn't already give.
+  macos:
+    name: macOS (check + test)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check --workspace --all-targets
+      - name: cargo test
+        run: cargo test --workspace
