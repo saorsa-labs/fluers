@@ -27,3 +27,7 @@ Cargo.lock.bak
 fluers-data/
 agent/
 .inline
+
+# PR-body scratch files
+.wp1-pr-body.md
+.wp2-pr-body.md

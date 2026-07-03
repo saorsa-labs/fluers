@@ -28,6 +28,7 @@ pub mod event;
 pub mod json_file_adapter;
 pub mod local_env;
 pub mod persistence;
+pub mod process_sandbox;
 pub mod runner;
 pub mod sandbox;
 pub mod session;
@@ -43,8 +44,12 @@ pub use event::{Event, EventBus};
 pub use json_file_adapter::JsonFileAdapter;
 pub use local_env::LocalSessionEnv;
 pub use persistence::PersistenceAdapter;
+pub use process_sandbox::{
+    Enforcement, ExecSandboxContext, OnUnavailable, ProcessSandbox, SandboxPolicy, SandboxProfile,
+    WrappedCommand,
+};
 pub use runner::SessionRunner;
-pub use sandbox::{local, Sandbox};
+pub use sandbox::{local, LocalSandbox, Sandbox};
 pub use session::{Session, SessionId, SessionState, SessionStore};
 pub use skill::Skill;
 pub use tool::mvp_tools;

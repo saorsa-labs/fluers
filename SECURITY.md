@@ -23,17 +23,53 @@ it is not a defense against a determined adversary with host access.
 
 ### Roadmap to isolation
 
-1. **MVP 0 / 0.5** — fd-anchored path confinement (done): every read, write,
+1. **0.5** — fd-anchored path confinement (done): every read, write,
    search, and exec cwd resolves off a single held root fd via `openat`
    per-component walks with `O_NOFOLLOW` + an authoritative `fstat` on the
    opened leaf fd. There is no canonicalize-then-contain step in any data path.
-2. **Later** — OS-level isolation: `chroot`/landlock (Linux), seatbelt
-   sandbox-exec (macOS), or separate UID execution.
-3. **MVP 4** — remote container sandbox (E2B / Daytona) behind the `Sandbox`
-   trait, where the `SessionEnv` talks to a disposable VM.
+2. **0.6 (WP-2)** — **process-sandbox trait slot** (done, shape only): fluers
+   now defines a `ProcessSandbox` backend trait (`wrap(argv)+probe()`, see
+   `crates/fluers-runtime/src/process_sandbox.rs`) that a future shared crate
+   will implement. With no backend attached, spawn behaviour is byte-identical
+   to 0.5. `LocalSandbox::with_exec_sandbox` probes the backend at session
+   construction and **fail-closes** when policy requires `FullyEnforced` and
+   the backend reports less.
+3. **WP-5/4e** — **`saorsa-sandbox` integration**: the shared crate (extracted
+   from x0x-symphony XSY-0027) publishes real backends — native Tier 2
+   (Seatbelt on macOS, bubblewrap on Linux; prioritized for fae end-user
+   installs that have no Node) and srt. Fluers' local trait slot is then
+   replaced by, re-exported from, or adapted to that crate's final API (a
+   thin adapter is likely: as of 2026-07, symphony's `Sandbox` trait prepares
+   per command whereas fluers prepares once per session + cheap per-command
+   `wrap` — semantically C1–C4 aligned, concretely divergent). Config + wiring
+   only in fluers; if you find yourself writing Seatbelt/bubblewrap logic
+   here, wrong layer.
+4. **Backlog** — remote container sandbox (E2B / Daytona) demoted to optional;
+   neither fae nor symphony needs it.
 
-Until item 2 lands, treat `LocalSandbox` as a convenience for local
+Until item 3 lands, treat `LocalSandbox` as a convenience for local
 development, not a containment mechanism.
+
+### Enforced-boundary split (WP-2)
+
+When a `ProcessSandbox` backend **is** configured, the boundary is split by
+spawn kind:
+
+- **Spawned processes** (the `bash`/`exec` and `grep` tools, which shell out
+  via `sh -c`) go **through** the backend: every argv is `wrap()`ped so the
+  shell runs *inside* the boundary, and backend-required env additions
+  survive `env_clear()` (C1). The shell, and anything it spawns, is confined.
+- **In-process file tools** (`read`, `write`, `edit`, `glob`) are **not**
+  routed through `ProcessSandbox` — they operate in the fluers process itself
+  and remain under the fd-anchored path-containment described below. That is a
+  *containment* mechanism (it stops symlink/hardlink escapes), **not** a
+  security boundary against a hostile fluers process; a compromised fluers
+  process is outside `LocalSandbox`'s threat model (use a real backend for
+  untrusted work).
+
+This split is deliberate: the expensive boundary wraps only the commands that
+actually leave the process, while in-process file ops keep their cheap
+fd-anchored confinement.
 
 ## fd-anchored confinement (0.5.0) — what is covered
 
