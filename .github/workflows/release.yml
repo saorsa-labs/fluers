@@ -5,7 +5,7 @@
 # fluers-runtime which depends on it via { path, version }), mirroring the
 # saorsa-labs release pattern (saorsa-gossip/saorsa-cli/saorsa-node).
 #
-# Requires the `CRATES_IO_TOKEN` repository secret (a crates.io API token with
+# Requires the `CARGO_REGISTRY_TOKEN` repository secret (a crates.io API token with
 # publish-update scope for the `fluers-core` and `fluers-runtime` crates).
 #
 # Safety: dry_run defaults to true, and publish only runs on tag refs — so a
@@ -84,20 +84,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Fail fast if CRATES_IO_TOKEN secret is missing
+      - name: Fail fast if CARGO_REGISTRY_TOKEN secret is missing
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "::error::CRATES_IO_TOKEN repository secret is not set"
-            echo "Add it via: gh secret set CRATES_IO_TOKEN --repo saorsa-labs/fluers"
+            echo "::error::CARGO_REGISTRY_TOKEN repository secret is not set"
+            echo "Add it via: gh secret set CARGO_REGISTRY_TOKEN --repo saorsa-labs/fluers"
             exit 1
           fi
-          echo "CRATES_IO_TOKEN present"
+          echo "CARGO_REGISTRY_TOKEN present"
 
       - name: Publish crates (in dependency order, with retry)
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -u
           # publish_crate <name> <max_tries>
